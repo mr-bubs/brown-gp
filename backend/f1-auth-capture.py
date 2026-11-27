@@ -19,6 +19,9 @@ RECONNECT_DELAY = 5
 FSYNC_INTERVAL = 2.0
 PRE_ROLL_SECONDS = 30
 TOKEN_CHECK_INTERVAL = 5
+MID_SESSION_TIMING_WINDOW = 6
+MID_SESSION_TIMING_THRESHOLD = 8
+MID_SESSION_TIMING_MIN_SPAN = 2.0
 
 NEGOTIATE_URL = "https://livetiming.formula1.com/signalrcore/negotiate"
 WS_URL = "wss://livetiming.formula1.com/signalrcore"
@@ -212,6 +215,7 @@ def main():
 
     state_lock = threading.RLock()
     pre_roll = deque()
+    timing_activity = deque()
 
     session_writer = None
     session_capture_path = None
@@ -237,6 +241,21 @@ def main():
         while pre_roll and pre_roll[0][0] < cutoff:
             pre_roll.popleft()
 
+    def note_timing_activity(now_monotonic):
+        timing_activity.append(now_monotonic)
+        cutoff = now_monotonic - MID_SESSION_TIMING_WINDOW
+
+        while timing_activity and timing_activity[0] < cutoff:
+            timing_activity.popleft()
+
+        if len(timing_activity) < MID_SESSION_TIMING_THRESHOLD:
+            return False
+
+        return (
+            timing_activity[-1] - timing_activity[0]
+            >= MID_SESSION_TIMING_MIN_SPAN
+        )
+
     def write_session_record(record):
         nonlocal session_counts
 
@@ -249,7 +268,7 @@ def main():
             feed = str(record.get("feed", "unknown"))
             session_counts[feed] = session_counts.get(feed, 0) + 1
 
-    def start_session_capture(info):
+    def start_session_capture(info, reason="SessionStatus Started"):
         nonlocal session_writer
         nonlocal session_capture_path
         nonlocal session_counts
@@ -280,6 +299,7 @@ def main():
                 "received_at": now_iso(),
                 "authenticated": True,
                 "pre_roll_seconds": PRE_ROLL_SECONDS,
+                "reason": reason,
             })
 
             meeting = session_info.get("Meeting") or {}
@@ -288,6 +308,7 @@ def main():
 
             print("=" * 72)
             print(f"[SESSION START] {event_name} — {session_name}")
+            print(f"[TRIGGER]       {reason}")
             print(f"[CAPTURE]       {session_capture_path}")
             print("=" * 72)
 
@@ -345,7 +366,7 @@ def main():
     print(f"[PRE-ROLL]     {PRE_ROLL_SECONDS}s")
     print(f"[RECONNECT]    {RECONNECT_DELAY}s after ordinary disconnects")
     print("[TOKEN]        File is monitored; replacement triggers re-authentication")
-    print("[WAITING]      Waiting for SessionInfo.SessionStatus = Started")
+    print("[WAITING]      Waiting for session start or sustained live feed activity")
     print("=" * 72)
 
     try:
@@ -460,8 +481,24 @@ def main():
                                 trim_pre_roll(now_mono)
 
                                 status = observed_session_info.get("SessionStatus")
+                                trigger_reason = None
+
                                 if status == "Started":
-                                    start_session_capture(observed_session_info)
+                                    trigger_reason = "SessionStatus Started"
+                                elif feed in ("Position.z", "CarData.z"):
+                                    trigger_reason = f"Mid-session {feed} detected"
+                                elif feed == "TimingData" and note_timing_activity(now_mono):
+                                    trigger_reason = "Sustained live TimingData detected"
+
+                                if trigger_reason:
+                                    print(
+                                        f"[LIVE DETECT]   {trigger_reason}; "
+                                        "starting capture"
+                                    )
+                                    start_session_capture(
+                                        observed_session_info,
+                                        trigger_reason,
+                                    )
 
                                     feed_count = session_counts.get(feed, 0)
                                     print(
