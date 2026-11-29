@@ -19,6 +19,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 import datetime
+import copy
+import logging
+import tempfile
+import threading
+import unicodedata
+import urllib.parse
+import requests
+from signalrcore.hub_connection_builder import HubConnectionBuilder
 
 # Suppress FastF1 deprecation warnings to keep logs clean
 warnings.simplefilter(action='ignore', category=FutureWarning)
@@ -71,10 +79,15 @@ def _get_track_map(event: str, year: int) -> dict:
 
     return {"points": [], "source_year": None}
 
-LIVE_DATA = {
-    "SessionInfo": {}, "TimingData": {}, "TimingAppData": {},
-    "Position": {}, "RaceControlMessages": {"Messages": []}, "DriverList": {}
-}
+def empty_live_data():
+    return {
+        "SessionInfo": {}, "TimingData": {}, "TimingAppData": {},
+        "Position": {}, "RaceControlMessages": {"Messages": []}, "DriverList": {},
+        "SessionData": {}, "ExtrapolatedClock": {}, "LapCount": {}, "TrackStatus": {},
+        "TimingStats": {}, "TopThree": {}, "WeatherData": {}, "Heartbeat": {}, "RcmSeries": {},
+    }
+
+LIVE_DATA = empty_live_data()
 
 ALL_RACES = [
     (2026, "Japan"), (2026, "China"), (2026, "Australia"),
@@ -103,6 +116,315 @@ def deep_update(mapping, update_dict):
         else:
             mapping[k] = v
     return mapping
+
+# Lifecycle state is owned by the asyncio event loop, not callback threads.
+SESSION_STATE_FILE = os.path.expanduser("~/.config/brown-gp/session_state.json")
+STATUSES = {"Inactive", "Started", "Aborted", "Finished", "Finalised"}
+live_lock = asyncio.Lock()
+recap_refresh = asyncio.Event()
+recap_cache = {}
+last_persisted_state = None
+upstream_connected = False
+upstream_subscribed = False
+
+def fresh_lifecycle():
+    return dict(status=None, has_started=False, status_time=None, status_index=-1,
+                series_index=-1, qualifying_part=None, identity_time=None,
+                retired_keys=[], completed_info={}, recap_target={},
+                genuine_roster=False, synchronized=False)
+
+LIFECYCLE = fresh_lifecycle()
+
+def utc_stamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+def session_start(info):
+    try:
+        dt = datetime.datetime.fromisoformat(info["StartDate"].replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            offset = info["GmtOffset"]
+            sign = -1 if offset.startswith("-") else 1
+            parts = offset.lstrip("+-").split(":")
+            delta = datetime.timedelta(hours=int(parts[0]), minutes=int(parts[1]),
+                                       seconds=int(parts[2]) if len(parts) > 2 else 0)
+            dt = dt.replace(tzinfo=datetime.timezone(sign * delta))
+        return dt.timestamp()
+    except (KeyError, AttributeError, TypeError, ValueError, IndexError, OSError, OverflowError):
+        return None
+
+def session_key(info):
+    key = info.get("Key") if isinstance(info, dict) else None
+    return str(key) if isinstance(key, (int, str)) and str(key) else None
+
+def meeting(info):
+    value = info.get("Meeting")
+    return value if isinstance(value, dict) else {}
+
+def session_label(value):
+    if not isinstance(value, str):
+        return ""
+    value = unicodedata.normalize("NFKD", value.casefold())
+    value = " ".join("".join(c for c in value if not unicodedata.combining(c)).split())
+    return {"sprint shootout": "sprint qualifying", "sq": "sprint qualifying"}.get(value, value)
+
+def recap_has_results(value):
+    if not isinstance(value, dict) or not value.get("is_recap"):
+        return False
+    if value.get("recap_mode") == "off_week":
+        return bool(value.get("race"))
+    return value.get("recap_mode") == "mid_weekend" and bool(value.get("results"))
+
+def recap_matches(value, info):
+    if not recap_has_results(value) or not session_key(info):
+        return False
+    if value.get("session_key") is not None and str(value["session_key"]) != session_key(info):
+        return False
+    event, name = session_label(meeting(info).get("Name")), session_label(info.get("Name"))
+    start, generated = session_start(info), utc_stamp(value.get("timestamp"))
+    if not event or not name or start is None or generated is None or generated < start:
+        return False
+    year = str(info.get("StartDate", ""))[:4]
+    recap_year = str(value.get("season") or str(value.get("timestamp", ""))[:4])
+    return (year == recap_year and event == session_label(value.get("event_name"))
+            and name == session_label(value.get("last_session")))
+
+def selected_recap():
+    if not recap_has_results(recap_cache):
+        return None
+    target = LIFECYCLE["recap_target"]
+    if target:
+        return recap_cache if recap_matches(recap_cache, target) else None
+    info = LIVE_DATA["SessionInfo"]
+    if not session_key(info):
+        return recap_cache
+    start = session_start(info)
+    previous = utc_stamp(recap_cache.get("session_date_utc") or recap_cache.get("timestamp"))
+    same = (session_label(recap_cache.get("event_name")) == session_label(meeting(info).get("Name"))
+            and session_label(recap_cache.get("last_session")) == session_label(info.get("Name")))
+    if start is not None and previous is not None and previous < start and not same:
+        return recap_cache
+    return None
+
+def display_mode():
+    if LIFECYCLE["status"] != "Finalised" and LIFECYCLE["has_started"]:
+        return "live" if LIFECYCLE["synchronized"] else "waiting"
+    if LIFECYCLE["status"] in ("Aborted", "Finished"):
+        return "waiting"
+    return "recap" if selected_recap() is not None else "waiting"
+
+def session_view():
+    info = dict(LIVE_DATA["SessionInfo"])
+    mode = display_mode()
+    info.update(BrownGPMode=mode, RecapData=selected_recap() if mode == "recap" else None,
+                BrownGPLifecycleStatus=LIFECYCLE["status"],
+                BrownGPQualifyingPart=LIFECYCLE["qualifying_part"],
+                BrownGPSynchronized=LIFECYCLE["synchronized"],
+                BrownGPUpstreamConnected=upstream_connected,
+                BrownGPSubscriptionRequested=upstream_subscribed)
+    return info
+
+def read_recap_cache():
+    try:
+        with open("recap_cache.json", encoding="utf-8") as f:
+            value = json.load(f)
+        return value if recap_has_results(value) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+def atomic_json(path, value):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".brown-gp-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+def persist_session():
+    global last_persisted_state
+    if not session_key(LIVE_DATA["SessionInfo"]):
+        return
+    try:
+        value = {
+            "version": 1, "session_info": LIVE_DATA["SessionInfo"],
+            "driver_list": LIVE_DATA["DriverList"] if LIFECYCLE["genuine_roster"] else {},
+            "lifecycle": {k: v for k, v in LIFECYCLE.items() if k != "synchronized"},
+        }
+        serialized = json.dumps(value, separators=(",", ":"))
+        if serialized != last_persisted_state:
+            atomic_json(SESSION_STATE_FILE, value)
+            last_persisted_state = serialized
+    except (OSError, ValueError, TypeError):
+        print("[SESSION] Could not persist session metadata")
+
+def restore_session():
+    try:
+        with open(SESSION_STATE_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        info, drivers, life = saved["session_info"], saved["driver_list"], saved["lifecycle"]
+        if saved["version"] != 1 or not session_key(info) or not isinstance(drivers, dict) or not isinstance(life, dict):
+            raise ValueError("state shape")
+        restored = fresh_lifecycle()
+        restored.update({k: life[k] for k in restored if k in life and k != "synchronized"})
+        if (restored["status"] not in STATUSES | {None}
+            or any(type(restored[k]) is not bool for k in ("has_started", "genuine_roster"))
+            or any(type(restored[k]) is not int for k in ("status_index", "series_index"))
+            or any(restored[k] is not None and type(restored[k]) not in (int, float)
+                   for k in ("status_time", "identity_time"))
+            or not isinstance(restored["retired_keys"], list)
+            or not all(isinstance(k, str) for k in restored["retired_keys"])
+            or any(not isinstance(restored[k], dict) for k in ("completed_info", "recap_target"))):
+            raise ValueError("state fields")
+        LIVE_DATA["SessionInfo"] = info
+        LIVE_DATA["DriverList"] = drivers if restored["genuine_roster"] else {}
+        LIFECYCLE.update(restored)
+        # A metadata-only restart is NOT a synchronized timing table.
+        print("[SESSION] Restored metadata; timing synchronization not assumed")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        print("[SESSION] Ignoring unreadable session metadata cache")
+
+def begin_session(info, stamp):
+    old = LIVE_DATA["SessionInfo"]
+    completed, target = LIFECYCLE["completed_info"], LIFECYCLE["recap_target"]
+    retired = list(LIFECYCLE["retired_keys"])
+    if session_key(old):
+        retired.append(session_key(old))
+        # A genuinely new key supersedes an old active session even if the
+        # Finalised event was missed; never manufacture a Finalised status.
+        if LIFECYCLE["has_started"]:
+            target = copy.deepcopy(old)
+    LIVE_DATA.clear()
+    LIVE_DATA.update(empty_live_data())
+    LIFECYCLE.clear()
+    LIFECYCLE.update(fresh_lifecycle())
+    LIFECYCLE.update(completed_info=completed, recap_target=target,
+                     retired_keys=retired[-64:], identity_time=stamp)
+    LIVE_DATA["SessionInfo"] = copy.deepcopy(info)
+    recap_refresh.set()
+
+def accept_status(status, stamp, index=None):
+    if not isinstance(status, str) or status not in STATUSES:
+        return False
+    if index is not None:
+        if index <= LIFECYCLE["status_index"]:
+            return False
+        LIFECYCLE["status_index"] = index
+    old_stamp = LIFECYCLE["status_time"]
+    if stamp is not None and old_stamp is not None and stamp < old_stamp:
+        # A historical Started entry can prove that an Inactive session
+        # has already run, but must not replace its newer status.
+        if index is not None and status == "Started":
+            LIFECYCLE["has_started"] = True
+        return False
+    if LIFECYCLE["status"] == "Finalised" and status != "Finalised":
+        return False
+    changed = LIFECYCLE["status"] != status
+    LIFECYCLE["status"] = status
+    if stamp is not None:
+        LIFECYCLE["status_time"] = stamp
+    if status == "Started":
+        LIFECYCLE["has_started"] = True
+    if status == "Finalised":
+        LIFECYCLE["completed_info"] = copy.deepcopy(LIVE_DATA["SessionInfo"])
+        LIFECYCLE["recap_target"] = copy.deepcopy(LIVE_DATA["SessionInfo"])
+        if changed:
+            recap_refresh.set()
+    return True
+
+def series_entries(value):
+    if isinstance(value, list):
+        return list(enumerate(value))
+    if isinstance(value, dict):
+        return sorted((int(k), v) for k, v in value.items() if str(k).isdigit())
+    return []
+
+def entry_stamp(entry):
+    for field in ("Utc", "Timestamp", "Time"):
+        stamp = utc_stamp(entry.get(field))
+        if stamp is not None:
+            return stamp
+    return None
+
+def apply_session_info(content, stamp):
+    if not isinstance(content, dict):
+        return False, False
+    old = LIVE_DATA["SessionInfo"]
+    key, old_key = session_key(content), session_key(old)
+    new = bool(key and key != old_key)
+    if new:
+        if key in LIFECYCLE["retired_keys"]:
+            return False, False
+        a, b = session_start(old), session_start(content)
+        if a is not None and b is not None and b < a:
+            return False, False
+        if stamp is not None and LIFECYCLE["identity_time"] is not None and stamp < LIFECYCLE["identity_time"]:
+            return False, False
+        begin_session(content, stamp)
+    elif not old_key:
+        return False, False
+    elif not key and meeting(old).get("Key") is not None and meeting(content).get("Key") is not None:
+        if meeting(old)["Key"] != meeting(content)["Key"]:
+            return False, False
+    patch = copy.deepcopy(content)
+    status = patch.pop("SessionStatus", None)
+    if not new:
+        deep_update(LIVE_DATA["SessionInfo"], patch)
+    if isinstance(status, str) and status in STATUSES:
+        if accept_status(status, stamp):
+            LIVE_DATA["SessionInfo"]["SessionStatus"] = status
+    elif status is not None:
+        LIVE_DATA["SessionInfo"]["SessionStatus"] = status
+    if LIFECYCLE["status"] == "Finalised":
+        LIFECYCLE["completed_info"] = copy.deepcopy(LIVE_DATA["SessionInfo"])
+        LIFECYCLE["recap_target"] = copy.deepcopy(LIVE_DATA["SessionInfo"])
+    start = session_start(LIVE_DATA["SessionInfo"])
+    # An inactive state encountered midway through a cold join could be a
+    # suspension. Require evidence that collection began before the start.
+    if (not LIFECYCLE["has_started"] and LIFECYCLE["status"] in (None, "Inactive")
+        and start is not None and stamp is not None and stamp <= start):
+        LIFECYCLE["synchronized"] = True
+    return True, new
+
+def apply_session_data(content, stamp):
+    if not isinstance(content, dict):
+        return
+    for index, entry in series_entries(content.get("StatusSeries")):
+        if isinstance(entry, dict):
+            accept_status(entry.get("SessionStatus"), entry_stamp(entry) or stamp, index)
+    # An Inactive StatusSeries can also be the first pre-start signal.
+    start = session_start(LIVE_DATA["SessionInfo"])
+    if (not LIFECYCLE["has_started"] and LIFECYCLE["status"] == "Inactive"
+        and start is not None and stamp is not None and stamp <= start):
+        LIFECYCLE["synchronized"] = True
+    for index, entry in series_entries(content.get("Series")):
+        if isinstance(entry, dict) and index >= LIFECYCLE["series_index"] and "QualifyingPart" in entry:
+            LIFECYCLE["qualifying_part"] = entry["QualifyingPart"]
+            LIFECYCLE["series_index"] = index
+
+def merge_live_feed(feed, content):
+    if feed not in LIVE_DATA:
+        return
+    if isinstance(content, dict):
+        if not isinstance(LIVE_DATA[feed], dict):
+            LIVE_DATA[feed] = {}
+        deep_update(LIVE_DATA[feed], content)
+    elif isinstance(content, list):
+        LIVE_DATA[feed] = content
 
 def cache_key(year, circuit): return f"{year}_{circuit.replace(' ', '_').replace('/', '-')}"
 def cache_path(year, circuit): return os.path.join("replay_cache", f"{cache_key(year, circuit)}.jsonl")
@@ -536,55 +858,102 @@ def _extract_fp_full(year, event, session_name):
         return res
     except: return []
 
-def _generate_and_save_recap():
+def _generate_and_save_recap(target=None):
     print("[RECAP] Building Recap Data...")
     now = pd.Timestamp.utcnow().tz_localize(None)
-    schedule = fastf1.get_event_schedule(now.year)
-    past_events = schedule[schedule['Session1DateUtc'] + pd.Timedelta(hours=2, minutes=30) < now]
-    if past_events.empty: return
-    event = past_events.iloc[-1]
+    year = now.year
+    if target:
+        try:
+            year = int(target["StartDate"][:4])
+        except (KeyError, TypeError, ValueError):
+            return
+    schedule = fastf1.get_event_schedule(year)
     sessions_finished = []
-    for i in range(1, 6):
-        date_col = f'Session{i}DateUtc'
-        if date_col in event and pd.notna(event[date_col]):
-            if event[date_col] + pd.Timedelta(hours=2, minutes=30) < now:
-                sessions_finished.append(event[f'Session{i}'])
+    last_date = None
+    if target:
+        event_name = session_label(meeting(target).get("Name"))
+        requested_name = session_label(target.get("Name"))
+        matches = schedule[schedule["EventName"].map(session_label) == event_name]
+        if len(matches) != 1 or not requested_name:
+            return
+        event = matches.iloc[0]
+        for i in range(1, 6):
+            name, date = event.get(f"Session{i}"), event.get(f"Session{i}DateUtc")
+            if pd.notna(name) and pd.notna(date):
+                sessions_finished.append(name)
+                if session_label(name) == requested_name:
+                    last_date = date
+                    break
+        if last_date is None:
+            return
+    else:
+        past_events = schedule[schedule['Session1DateUtc'] + pd.Timedelta(hours=2, minutes=30) < now]
+        if past_events.empty: return
+        event = past_events.iloc[-1]
+        for i in range(1, 6):
+            date_col = f'Session{i}DateUtc'
+            if date_col in event and pd.notna(event[date_col]):
+                if event[date_col] + pd.Timedelta(hours=2, minutes=30) < now:
+                    sessions_finished.append(event[f'Session{i}'])
+                    last_date = event[date_col]
     if not sessions_finished: return
     last_session = sessions_finished[-1]
     is_off_week = (last_session == "Race")
     recap = {"is_recap": True, "recap_mode": "off_week" if is_off_week else "mid_weekend", "event_name": event['EventName'], "last_session": last_session, "timestamp": str(now)}
     
     if is_off_week:
-        recap["race"] = _extract_race(now.year, event['EventName'], 'Race')
-        recap["quali"] = _extract_quali(now.year, event['EventName'], 'Qualifying')
+        recap["race"] = _extract_race(year, event['EventName'], 'Race')
+        recap["quali"] = _extract_quali(year, event['EventName'], 'Qualifying')
         
         fp_mapping = {'Practice 1': 'fp1', 'Practice 2': 'fp2', 'Practice 3': 'fp3'}
         for s_name in sessions_finished:
             if s_name in ['Sprint Shootout', 'Sprint Qualifying', 'SQ']:
-                recap["sprint_quali"] = _extract_quali(now.year, event['EventName'], s_name)
+                recap["sprint_quali"] = _extract_quali(year, event['EventName'], s_name)
             elif s_name == 'Sprint':
-                recap["sprint"] = _extract_race(now.year, event['EventName'], s_name)
+                recap["sprint"] = _extract_race(year, event['EventName'], s_name)
             elif s_name in fp_mapping:
-                recap[fp_mapping[s_name]] = _extract_fp_top3(now.year, event['EventName'], s_name)
+                recap[fp_mapping[s_name]] = _extract_fp_top3(year, event['EventName'], s_name)
     else:
         if last_session in ['Qualifying', 'Sprint Shootout', 'Sprint Qualifying', 'SQ']:
-            recap["results"] = _extract_quali(now.year, event['EventName'], last_session)
+            recap["results"] = _extract_quali(year, event['EventName'], last_session)
             recap["session_type"] = "Qualifying"
         elif last_session in ['Race', 'Sprint']:
-            recap["results"] = _extract_race(now.year, event['EventName'], last_session)
+            recap["results"] = _extract_race(year, event['EventName'], last_session)
             recap["session_type"] = "Race"
         else:
-            recap["results"] = _extract_fp_full(now.year, event['EventName'], last_session)
+            recap["results"] = _extract_fp_full(year, event['EventName'], last_session)
             recap["session_type"] = "Practice"
             
-    with open("recap_cache.json", "w") as f: json.dump(recap, f)
+    recap["season"] = year
+    recap["session_date_utc"] = str(last_date)
+    if target and session_key(target):
+        recap["session_key"] = target["Key"]
+    if not recap_has_results(recap):
+        print("[RECAP] Results not ready; retaining previous cache")
+        return
+    atomic_json("recap_cache.json", recap)
     print("[RECAP] Recap Data Saved!")
 
 async def build_recap_data():
+    global recap_cache
     while True:
-        try: await asyncio.to_thread(_generate_and_save_recap)
-        except Exception as e: print(f"[RECAP] Error generating recap: {e}")
-        await asyncio.sleep(1800)
+        recap_refresh.clear()
+        async with live_lock:
+            target = copy.deepcopy(LIFECYCLE["recap_target"])
+        try:
+            await asyncio.to_thread(_generate_and_save_recap, target or None)
+            updated = await asyncio.to_thread(read_recap_cache)
+            async with live_lock:
+                before = session_view()
+                recap_cache = updated
+                if session_view() != before:
+                    await publish_snapshot_locked()
+        except Exception as e:
+            print(f"[RECAP] Error generating recap: {e}")
+        try:
+            await asyncio.wait_for(recap_refresh.wait(), timeout=1800)
+        except asyncio.TimeoutError:
+            pass
 
 @app.get("/")
 def read_root():
@@ -957,33 +1326,17 @@ async def get_track_map(event: str, year: int = 2026):
     return JSONResponse(await asyncio.to_thread(_get_track_map, event, year))
 
 @app.get("/api/session")
-def get_session(): 
-    session_info = LIVE_DATA.get("SessionInfo", {}).copy()
-    timing_data = LIVE_DATA.get("TimingData", {})
-    has_live_timing = bool(timing_data and timing_data.get("Lines"))
-    real_status = session_info.get("SessionStatus", "Offline")
-    is_offline = real_status in ["Offline", "Finished"] or not session_info
-    
-    if has_live_timing and real_status != "Finished":
-        is_offline = False
-        session_info["SessionStatus"] = "Active"
-        session_info["Type"] = session_info.get("Type", "Practice")
-        
-    if is_offline and os.path.exists("recap_cache.json"):
-        if not has_live_timing:
-            try:
-                with open("recap_cache.json", "r") as f: session_info["RecapData"] = json.load(f)
-            except: pass
-    return session_info
+async def get_session():
+    return session_view()
 
 @app.get("/api/timing")
-def get_timing(): return LIVE_DATA.get("TimingData", {})
+async def get_timing(): return LIVE_DATA.get("TimingData", {})
 @app.get("/api/timingapp")
-def get_timing_app(): return LIVE_DATA.get("TimingAppData", {})
+async def get_timing_app(): return LIVE_DATA.get("TimingAppData", {})
 @app.get("/api/messages")
-def get_messages(): return LIVE_DATA.get("RaceControlMessages", {})
+async def get_messages(): return LIVE_DATA.get("RaceControlMessages", {})
 @app.get("/api/drivers")
-def get_drivers(): return LIVE_DATA.get("DriverList", {})
+async def get_drivers(): return LIVE_DATA.get("DriverList", {})
 @app.get("/api/cache-status")
 def get_cache_status():
     by_year = {}
@@ -999,13 +1352,43 @@ def get_cache_status():
     return JSONResponse({str(y): by_year[y] for y in sorted(by_year.keys(), reverse=True)})
 
 connected_clients = set()
+
+def snapshot_payload():
+    return {"type": "session_snapshot",
+            **{feed: value for feed, value in LIVE_DATA.items() if feed != "SessionInfo"},
+            "SessionInfo": session_view()}
+
+async def broadcast_locked(payload):
+    if not connected_clients:
+        return
+    raw = json.dumps(payload, separators=(",", ":"))
+    async def send(client):
+        try:
+            await asyncio.wait_for(client.send_text(raw), timeout=2)
+        except Exception:
+            connected_clients.discard(client)
+            try:
+                await asyncio.wait_for(client.close(), timeout=1)
+            except Exception:
+                pass
+    await asyncio.gather(*(send(client) for client in list(connected_clients)))
+
+async def publish_snapshot_locked():
+    await broadcast_locked(snapshot_payload())
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
-    connected_clients.add(websocket)
     try:
-        while True: await websocket.receive_text()
-    except: connected_clients.discard(websocket)
+        async with live_lock:
+            await asyncio.wait_for(websocket.send_text(json.dumps(snapshot_payload())), timeout=5)
+            connected_clients.add(websocket)
+        while True:
+            await websocket.receive_text()
+    except Exception:
+        pass
+    finally:
+        connected_clients.discard(websocket)
 
 @app.websocket("/ws/replay")
 async def replay_ws_endpoint(websocket: WebSocket):
@@ -1071,64 +1454,317 @@ def _build_fallback_roster():
                 roster[str(drv)] = {"Tla": str(info['Abbreviation']), "TeamColour": str(info['TeamColor']).replace('#', ''), "FirstName": str(info['FirstName']), "LastName": str(info['LastName']), "Line": int(drv)}
             except: pass
         if roster:
-            LIVE_DATA["DriverList"] = roster
-            print("[ROSTER] Offline decoder ring successfully locked in!")
+            return roster
     except Exception as e:
         print(f"[ROSTER] Failed to build fallback roster: {e}")
 
-async def f1_signalr_client():
-    global LIVE_DATA
-    url = 'https://livetiming.formula1.com/signalr'
-    while True:
+async def install_fallback_roster():
+    roster = await asyncio.to_thread(_build_fallback_roster)
+    if not roster:
+        return
+    async with live_lock:
+        if not session_key(LIVE_DATA["SessionInfo"]) and not LIFECYCLE["genuine_roster"] and not LIVE_DATA["DriverList"]:
+            LIVE_DATA["DriverList"] = roster
+            print("[ROSTER] Offline decoder ring successfully locked in!")
+            await publish_snapshot_locked()
+
+# Proven authenticated SignalRCore configuration from session-test.py.
+TOKEN_FILE = os.path.expanduser('~/.config/brown-gp/f1-token')
+NEGOTIATE_URL = 'https://livetiming.formula1.com/signalrcore/negotiate'
+WS_URL = 'wss://livetiming.formula1.com/signalrcore'
+RECONNECT_DELAY = 5
+TOKEN_CHECK_INTERVAL = 5
+TOPICS = [
+    'Heartbeat', 'CarData.z', 'Position.z', 'ExtrapolatedClock',
+    'TopThree', 'RcmSeries', 'TimingStats', 'TimingAppData',
+    'WeatherData', 'TrackStatus', 'DriverList', 'RaceControlMessages',
+    'SessionInfo', 'SessionData', 'LapCount', 'TimingData',
+]
+HEADERS = {
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36'
+    ),
+    'Origin': 'https://www.formula1.com',
+    'Referer': 'https://www.formula1.com/',
+}
+
+stop_event = threading.Event()
+worker_thread = None
+feed_task = None
+feed_queue = None
+event_loop = None
+background_tasks = []
+connection_attempt = 0
+
+def load_access_token():
+    if not os.path.exists(TOKEN_FILE):
+        raise RuntimeError('Token file not found: ' + TOKEN_FILE)
+    with open(TOKEN_FILE, 'r', encoding='utf-8') as f:
+        raw = f.read().strip()
+    if not raw:
+        raise RuntimeError('Token file is empty')
+    if raw.startswith('eyJ'):
+        return raw
+    try:
+        obj = json.loads(urllib.parse.unquote(raw))
+    except Exception as exc:
+        raise RuntimeError('Could not decode login-session cookie') from exc
+    candidates = []
+    if isinstance(obj, dict):
+        candidates.extend(obj.get(k) for k in (
+            'subscriptionToken', 'accessToken', 'activationToken', 'token'
+        ))
+        data = obj.get('data')
+        if isinstance(data, dict):
+            candidates.extend(data.get(k) for k in (
+                'subscriptionToken', 'accessToken', 'activationToken', 'token'
+            ))
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    raise RuntimeError('No access token found in login-session cookie')
+
+
+def token_signature():
+    stat = os.stat(TOKEN_FILE)
+    return stat.st_mtime_ns, stat.st_size
+
+
+def get_aws_cookie():
+    headers = dict(HEADERS)
+    try:
+        response = requests.options(
+            NEGOTIATE_URL, headers=headers, timeout=10,
+        )
+        cookie = response.cookies.get('AWSALBCORS')
+        if cookie:
+            headers['Cookie'] = 'AWSALBCORS=' + cookie
+            print('[SIGNALR] AWSALBCORS cookie received')
+        else:
+            print('[SIGNALR] No AWSALBCORS cookie (OPTIONS %s)' % response.status_code)
+    except Exception as exc:
+        print('[SIGNALR] Pre-negotiate warning: %s' % type(exc).__name__)
+    return headers
+
+
+def queue_feed(attempt, feed, content, stamp=None):
+    if not stop_event.is_set() and event_loop is not None and feed_queue is not None:
         try:
-            print("[SIGNALR] Negotiating connection with F1 Servers...")
-            ws_headers = {"User-Agent": "BestHTTP"}
-            async with aiohttp.ClientSession(headers=ws_headers) as session:
-                async with session.get(f"{url}/negotiate?clientProtocol=1.5&connectionData=[%7B%22name%22:%22Streaming%22%7D]") as resp:
-                    data = await resp.json()
-                    token = quote(data['ConnectionToken'])
-                    cookie_header = "; ".join([f"{key}={val.value}" for key, val in resp.cookies.items()])
-                ws_url = f"wss://livetiming.formula1.com/signalr/connect?clientProtocol=1.5&transport=webSockets&connectionToken={token}&connectionData=[%7B%22name%22:%22Streaming%22%7D]"
-                connect_headers = {"User-Agent": "BestHTTP"}
-                if cookie_header:
-                    connect_headers["Cookie"] = cookie_header
-                async with websockets.connect(ws_url, additional_headers=connect_headers) as ws:
-                    print("[SIGNALR] Connected! Subscribing to live telemetry feeds...")
-                    sub_msg = {"H": "Streaming", "M": "Subscribe", "A": [["Heartbeat", "CarData.z", "Position.z", "ExtrapolatedClock", "TopThree", "RcmSeries", "TimingStats", "TimingAppData", "WeatherData", "TrackStatus", "DriverList", "RaceControlMessages", "SessionInfo", "SessionData", "LapCount", "TimingData"]], "I": 1}
-                    await ws.send(json.dumps(sub_msg))
-                    while True:
-                        msg = await ws.recv()
-                        data = json.loads(msg)
-                        if 'M' in data:
-                            for m in data['M']:
-                                if m['A']:
-                                    feed, content = m['A'][0], m['A'][1]
-                                    if type(content) == str and len(content) > 50 and feed in ['CarData.z', 'Position.z']:
-                                        try:
-                                            content = json.loads(zlib.decompress(base64.b64decode(content), -zlib.MAX_WBITS))
-                                            feed = feed.replace('.z', '')
-                                        except: pass
-                                    if feed in LIVE_DATA:
-                                        if type(content) == dict: deep_update(LIVE_DATA[feed], content)
-                                        elif type(content) == list: LIVE_DATA[feed] = content
-                                    out_msg = json.dumps({"type": "live_update", feed: content})
-                                    for client in list(connected_clients):
-                                        try: await client.send_text(out_msg)
-                                        except: pass
-        except Exception as e:
-            print(f"[SIGNALR] Disconnected or Error: {e}. Retrying in 5s...")
-            await asyncio.sleep(5)
+            event_loop.call_soon_threadsafe(feed_queue.put_nowait, (attempt, feed, content, stamp))
+        except RuntimeError:
+            pass
+
+def signalr_attempt(attempt):
+    disconnected, opened = threading.Event(), threading.Event()
+    hub = None
+    refresh = False
+    try:
+        signature = token_signature()
+        access_token = load_access_token()
+        if token_signature() != signature:
+            return True
+        headers = get_aws_cookie()
+        if stop_event.is_set():
+            return False
+        hub = (HubConnectionBuilder().with_url(
+            WS_URL, options={"verify_ssl": True,
+                             "access_token_factory": lambda: access_token,
+                             "headers": headers}).build())
+
+        def on_open(*_args):
+            if not disconnected.is_set():
+                opened.set()
+                queue_feed(attempt, "_connection", (True, False))
+                print("[SIGNALR] F1 WebSocket connected")
+
+        def on_close(*_args):
+            disconnected.set()
+            queue_feed(attempt, "_connection", (False, False))
+            print("[SIGNALR] F1 WebSocket closed")
+
+        def on_error(*_args):
+            print("[SIGNALR] SignalR callback error")
+
+        def on_feed(message):
+            if disconnected.is_set() or not isinstance(message, list) or len(message) < 2:
+                return
+            stamp = utc_stamp(message[2]) if len(message) > 2 else None
+            queue_feed(attempt, str(message[0]), message[1], stamp)
+
+        def on_subscription_complete(message):
+            # Diagnose only shape, not contents. F1's snapshot contract has
+            # not been verified; do not merge speculative completion data.
+            result = getattr(message, "result", None)
+            if isinstance(result, dict):
+                keys = sorted(k for k in result if k in TOPICS)
+                print("[SIGNALR] Subscribe completion feed keys:", ", ".join(keys) or "(none)")
+            else:
+                print("[SIGNALR] Subscribe completion result type:", type(result).__name__)
+
+        hub.on_open(on_open)
+        hub.on_close(on_close)
+        hub.on_error(on_error)
+        hub.on("feed", on_feed)
+        hub.start()
+        if stop_event.wait(1):
+            return False
+        if not opened.is_set() and not opened.wait(10):
+            raise RuntimeError("SignalR handshake not confirmed")
+        if disconnected.is_set() or stop_event.is_set():
+            return False
+        hub.send("Subscribe", [TOPICS], on_subscription_complete)
+        if not disconnected.is_set():
+            queue_feed(attempt, "_connection", (True, True))
+        print("[SIGNALR] Subscription request sent for", len(TOPICS), "feeds")
+        next_check = time.monotonic() + TOKEN_CHECK_INTERVAL
+        while not stop_event.is_set() and not disconnected.wait(1):
+            if time.monotonic() < next_check:
+                continue
+            next_check = time.monotonic() + TOKEN_CHECK_INTERVAL
+            try:
+                changed = token_signature() != signature
+            except OSError:
+                changed = False
+            if changed:
+                print("[SIGNALR] Token file changed; re-authenticating")
+                refresh = True
+                break
+    except Exception as exc:
+        print("[SIGNALR] Connection error:", type(exc).__name__)
+    finally:
+        disconnected.set()
+        if hub is not None:
+            try:
+                hub.stop()
+            except Exception:
+                pass
+        queue_feed(attempt, "_connection", (False, False))
+    return refresh
+
+def signalr_worker():
+    attempt = 0
+    while not stop_event.is_set():
+        attempt += 1
+        print("[SIGNALR] Authenticated connection attempt", attempt)
+        if not signalr_attempt(attempt):
+            stop_event.wait(RECONNECT_DELAY)
+
+async def apply_feed(feed, content, stamp=None):
+    async with live_lock:
+        if isinstance(content, str) and len(content) > 50 and feed in ("CarData.z", "Position.z"):
+            try:
+                content = json.loads(zlib.decompress(base64.b64decode(content), -zlib.MAX_WBITS))
+                feed = feed.replace(".z", "")
+            except Exception:
+                pass
+        before_mode, before_status = display_mode(), LIFECYCLE["status"]
+        new = False
+        metadata_change = False
+        current = session_key(LIVE_DATA["SessionInfo"])
+        first = LIFECYCLE["identity_time"]
+        if first is not None and stamp is not None and stamp < first:
+            return
+        if feed == "SessionInfo":
+            accepted, new = apply_session_info(content, stamp)
+            if not accepted:
+                return
+            metadata_change = True
+        elif current:
+            if feed == "DriverList" and isinstance(content, dict):
+                if not LIFECYCLE["genuine_roster"]:
+                    LIVE_DATA["DriverList"] = {}
+                LIFECYCLE["genuine_roster"] = True
+                metadata_change = True
+            if feed == "SessionData":
+                apply_session_data(content, stamp)
+                metadata_change = True
+            merge_live_feed(feed, content)
+            if feed == "ExtrapolatedClock" and isinstance(content, dict) and content.get("Remaining") is not None:
+                LIVE_DATA["SessionInfo"]["SessionTimeToSession"] = content["Remaining"]
+        elif feed == "Position":
+            merge_live_feed(feed, content)
+        if metadata_change:
+            persist_session()
+        transition = new or before_mode != display_mode() or before_status != LIFECYCLE["status"]
+        if transition:
+            await publish_snapshot_locked()
+        if feed == "SessionInfo":
+            if not transition:
+                await broadcast_locked({"type": "live_update", "SessionInfo": session_view()})
+        else:
+            # Preserve all production feed distribution; unidentified updates
+            # are not accumulated into a future session's retained timing state.
+            payload = {"type": "live_update", feed: content}
+            if feed in ("ExtrapolatedClock", "SessionData"):
+                payload["SessionInfo"] = session_view()
+            await broadcast_locked(payload)
+
+async def consume_feeds():
+    global upstream_connected, upstream_subscribed, connection_attempt
+    while True:
+        attempt, feed, content, stamp = await feed_queue.get()
+        try:
+            if attempt < connection_attempt:
+                continue
+            connection_attempt = attempt
+            if feed == "_connection":
+                async with live_lock:
+                    if (upstream_connected, upstream_subscribed) != content:
+                        upstream_connected, upstream_subscribed = content
+                        await publish_snapshot_locked()
+            else:
+                await apply_feed(feed, content, stamp)
+        except Exception as exc:
+            print("[SIGNALR] Feed processing error:", type(exc).__name__)
+        finally:
+            feed_queue.task_done()
+
+async def f1_signalr_client():
+    global worker_thread, feed_task, feed_queue, event_loop
+    event_loop = asyncio.get_running_loop()
+    feed_queue = asyncio.Queue()
+    stop_event.clear()
+    for name in ("SignalRCoreClient", "signalrcore", "websocket"):
+        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
+    feed_task = asyncio.create_task(consume_feeds())
+    worker_thread = threading.Thread(target=signalr_worker, name="f1-production-signalrcore", daemon=True)
+    worker_thread.start()
 
 async def data_engine(): pass
 
 @app.on_event("startup")
 async def startup_event():
-    asyncio.create_task(asyncio.to_thread(_build_fallback_roster))
-    asyncio.create_task(f1_signalr_client())
-    asyncio.create_task(data_engine())
-    asyncio.create_task(background_precompute())
-    asyncio.create_task(build_recap_data())
+    global recap_cache
+    restore_session()
+    recap_cache = read_recap_cache()
+    await f1_signalr_client()
+    background_tasks.extend([
+        asyncio.create_task(install_fallback_roster()),
+        asyncio.create_task(data_engine()),
+        asyncio.create_task(background_precompute()),
+        asyncio.create_task(build_recap_data()),
+    ])
     print("[STARTUP] Server ready. Background tasks launched.")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    stop_event.set()
+    if worker_thread is not None:
+        await asyncio.to_thread(worker_thread.join, 25)
+        if worker_thread.is_alive():
+            print("[SIGNALR] Worker did not stop within shutdown timeout")
+    if feed_task is not None:
+        try:
+            await asyncio.wait_for(feed_queue.join(), timeout=3)
+        except asyncio.TimeoutError:
+            pass
+        feed_task.cancel()
+        await asyncio.gather(feed_task, return_exceptions=True)
+    for task in background_tasks:
+        task.cancel()
+    await asyncio.gather(*background_tasks, return_exceptions=True)
+    background_tasks.clear()
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=10000)
