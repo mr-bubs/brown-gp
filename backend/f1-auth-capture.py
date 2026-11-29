@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -15,6 +16,7 @@ from signalrcore.hub_connection_builder import HubConnectionBuilder
 TOKEN_FILE = os.path.expanduser("~/.config/brown-gp/f1-token")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CAPTURE_DIR = os.path.join(SCRIPT_DIR, "f1-captures")
+DOWNLOAD_CAPTURE_DIR = os.path.expanduser("~/storage/downloads/f1-captures")
 RECONNECT_DELAY = 5
 FSYNC_INTERVAL = 2.0
 PRE_ROLL_SECONDS = 30
@@ -109,6 +111,28 @@ def build_final_capture_path(session_info):
     while os.path.exists(f"{stem}-{suffix}{ext}"):
         suffix += 1
     return f"{stem}-{suffix}{ext}"
+
+
+def backup_completed_capture(final_path):
+    try:
+        os.makedirs(DOWNLOAD_CAPTURE_DIR, exist_ok=True)
+
+        destination = os.path.join(
+            DOWNLOAD_CAPTURE_DIR,
+            os.path.basename(final_path),
+        )
+
+        if os.path.exists(destination):
+            stem, ext = os.path.splitext(destination)
+            suffix = 2
+            while os.path.exists(f"{stem}-{suffix}{ext}"):
+                suffix += 1
+            destination = f"{stem}-{suffix}{ext}"
+
+        shutil.copy2(final_path, destination)
+        print(f"[BACKUP]        Copied to {destination} ✓")
+    except Exception as exc:
+        print(f"[BACKUP ERROR]  Could not copy capture to Downloads: {exc}")
 
 
 def token_signature():
