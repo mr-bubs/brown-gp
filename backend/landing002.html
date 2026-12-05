@@ -220,7 +220,7 @@ async function hydrate(){
     S.constructors=liveConstructors;
     S.round=latestRound;
     S.schedule=liveSchedule;
-    (hj||[]).forEach(d=>S.headshots[d.name_acronym]=d);
+    (Array.isArray(hj)?hj:[]).forEach(d=>S.headshots[d.name_acronym]=d);
     $('#roundCount').textContent=S.round;
     O.drivers=S.drivers;
     O.constructors=S.constructors;
